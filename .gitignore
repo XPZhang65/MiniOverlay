@@ -1,0 +1,13 @@
+# Local build tools & review logs
+tools/
+publish/
+codex_review.md
+
+# Build outputs & runtime files
+*.exe
+*.obj
+*.pdb
+*.ini
+*.log
+*.bmp
+*.zip
