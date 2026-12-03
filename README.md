@@ -9,6 +9,7 @@
 - **极简轻量**：单文件纯 C（[overlay.c](overlay.c)），编译后约 **90 KB**，仅依赖 Windows 系统库，**零第三方 DLL**，任务管理器私有工作集实测约 **0.75 MB**。
 - **不注入游戏**：通过 ETW 实时监听 DXGI（D3D10/11/12）与 D3D9 `Present` 事件采集前景应用帧率，不注入进程、不触发反作弊；自动追踪完整同名进程树（兼容 Chrome / Edge / Electron GPU 子进程）。
 - **Win11 桌面合成器自动回退（`DWM`）**：前台应用未主动走 DXGI/D3D9 交换链时（如滚动浏览器/Electron 应用或桌面操作），自动切换为 Windows 11 Compositor Clock（`dcomp.dll`），精确匹配当前显示器，**无需管理员权限**即可显示实时帧率。
+- **PUBG 帧率**：BattlEye 启动器隐藏后，如果显示器中央可见 PUBG，浮层会跟踪游戏窗口。等待游戏帧样本时显示 `FPS --`。
 - **显卡通用 & 笔记本省电**：支持 NVIDIA / AMD / Intel 显卡（使用标准 D3DKMT + PDH 接口），自动识别前台正在使用的 GPU；混合输出笔记本独显休眠时跳过温度查询，不唤醒独显耗电。
 - **完整外观自定义**：
   - **显示位置**：6 个预设位置（自动避开任务栏、全屏时贴边）+ **`Alt+Shift+M` 解锁自由拖动**（按相对比例保存，多屏不同分辨率/DPI 自动适配）。
@@ -29,6 +30,7 @@
 | 调整字体大小 | 托盘右键 → `字体大小`；解锁后 **`Shift + 滚轮`** 逐像素微调 |
 | 退出 | `Alt+Shift+Q`，或托盘右键 → `退出` |
 | 保存配置 | 自动写入同目录 `MiniOverlay.ini`，重启自动恢复 |
+| 更新并保留设置 | 退出浮层，在原目录替换 `MiniOverlay.exe` 后重新启动，即可沿用位置、透明度、字号和颜色。若换到新目录，请一并复制原来的 `MiniOverlay.ini`。 |
 | 开机自启（免 UAC） | 运行 `install-autostart.cmd`（注册最高权限计划任务）；`uninstall-autostart.cmd` 移除 |
 | 诊断日志 | `MiniOverlay.exe --dump`：每秒将数据写入同目录 `MiniOverlay.log` |
 

@@ -81,6 +81,7 @@ static SRWLOCK       g_fpsLock = SRWLOCK_INIT;
 static DWORD         g_pids[MAX_PIDS];
 static unsigned      g_nPids;
 static DWORD         g_fgPid;
+static BOOL          g_pubgTarget;                  /* UI thread: wait for game presents while loading */
 typedef struct { LONGLONG ts; ULONGLONG sc; DWORD pid; } Present;
 static Present       g_ring[RING];
 static unsigned      g_ringCount;
@@ -342,7 +343,10 @@ static void ComputeAppFps(int *fps, int *low1)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     LONGLONG f = g_qpf.QuadPart, newest = all[n - 1].ts;
-    if (now.QuadPart - newest > (f * 3) / 2) return; /* app stopped presenting -> fall back to DWM */
+    /* A game can still be rendering while the next ETW batch is in transit.
+       Allow two one-second flush/tick intervals plus scheduling jitter for PUBG. */
+    LONGLONG maxAge = g_pubgTarget ? (f * 5) / 2 : (f * 3) / 2;
+    if (now.QuadPart - newest > maxAge) return;
 
     /* a process tree may present on several swap chains: key by (pid, swapchain) and
        pick the one with the most presents during the last second (exact count, no cap) */
@@ -1086,7 +1090,7 @@ static UINT MonitorDpi(HMONITOR mon)
     return d ? d : 96;
 }
 
-static void Render(int fps, int low1, int gpuU, int gpuT, int cpuU, int cpuT, BOOL isDwm, HMONITOR mon)
+static void Render(int fps, int low1, int gpuU, int gpuT, int cpuU, int cpuT, BOOL isDwm, HMONITOR mon, HWND fg)
 {
     if (!g_visible) return;
     if (g_unlocked) mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1095,7 +1099,7 @@ static void Render(int fps, int low1, int gpuU, int gpuT, int cpuU, int cpuT, BO
     mi.cbSize = sizeof mi;
     GetMonitorInfoW(mon, &mi);
     UINT dpi = MonitorDpi(mon);
-    BOOL fgFull = IsFgFullscreen(GetForegroundWindow(), &mi.rcMonitor);
+    BOOL fgFull = IsFgFullscreen(fg, &mi.rcMonitor);
     RECT area = fgFull ? mi.rcMonitor : mi.rcWork;
 
     /* skip UpdateLayeredWindow when nothing changed (avoids waking DWM at 1 Hz while idle) */
@@ -1244,6 +1248,41 @@ static void Render(int fps, int low1, int gpuU, int gpuT, int cpuU, int cpuT, BO
     SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
+/* PUBG can leave a hidden BattlEye dialog as the Win32 foreground window while
+   the visible game is already rendering. Check the unobscured window on that
+   monitor before accepting this specific launcher -> game handoff. */
+static HWND PresentationWindow(HWND fg)
+{
+    if (!fg || IsWindowVisible(fg)) return fg;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof mi };
+    if (!GetMonitorInfoW(mon, &mi)) return fg;
+    POINT center = { (mi.rcMonitor.left + mi.rcMonitor.right) / 2,
+                     (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 };
+    HWND game = GetAncestor(WindowFromPoint(center), GA_ROOT);
+    wchar_t cls[32];
+    if (!game || IsIconic(game) || !GetClassNameW(game, cls, 32) || wcscmp(cls, L"UnrealWindow"))
+        return fg;
+
+    DWORD launcherPid = 0, gamePid = 0;
+    GetWindowThreadProcessId(fg, &launcherPid);
+    GetWindowThreadProcessId(game, &gamePid);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return fg;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof pe;
+    BOOL launcherFound = FALSE, gameFound = FALSE;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (pe.th32ProcessID == launcherPid)
+            launcherFound = !_wcsicmp(pe.szExeFile, L"TslGame_BE.exe");
+        if (pe.th32ProcessID == gamePid)
+            gameFound = !_wcsicmp(pe.szExeFile, L"TslGame.exe");
+        if (launcherFound && gameFound) break;
+    }
+    CloseHandle(snap);
+    return launcherFound && gameFound ? game : fg;
+}
+
 /* full same-exe process tree of the foreground window (handles Chrome/Edge/Electron/Firefox
    regardless of whether a root or child owns the window, or how deep the GPU child is) */
 static void UpdateTargets(DWORD pid, BOOL changed)
@@ -1252,6 +1291,7 @@ static void UpdateTargets(DWORD pid, BOOL changed)
     static ProcPair same[1024];
     DWORD list[MAX_PIDS];
     unsigned n = 0;
+    if (changed) g_pubgTarget = FALSE;
     if (pid) list[n++] = pid;
 
     HANDLE snap = pid ? CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) : INVALID_HANDLE_VALUE;
@@ -1263,6 +1303,7 @@ static void UpdateTargets(DWORD pid, BOOL changed)
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
             if (pe.th32ProcessID == pid) { wcscpy(name, pe.szExeFile); break; }
         if (name[0]) {
+            g_pubgTarget = !_wcsicmp(name, L"TslGame.exe");
             unsigned ns = 0;
             pe.dwSize = sizeof pe;
             for (BOOL ok = Process32FirstW(snap, &pe); ok && ns < 1024; ok = Process32NextW(snap, &pe))
@@ -1319,6 +1360,7 @@ static void CALLBACK FgHookProc(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG obj, 
 {
     (void)h; (void)ev; (void)obj; (void)child; (void)tid; (void)ms;
     if (!hwnd) return;
+    hwnd = PresentationWindow(hwnd);
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid || pid == GetCurrentProcessId()) return;
@@ -1330,7 +1372,7 @@ static void CALLBACK FgHookProc(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG obj, 
 static void Tick(void)
 {
     g_tick++;
-    HWND fg = GetForegroundWindow();
+    HWND fg = PresentationWindow(GetForegroundWindow());
     DWORD pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &pid);
     if (pid == GetCurrentProcessId()) pid = g_fgPid;
@@ -1343,7 +1385,7 @@ static void Tick(void)
     int fps = -1, low1 = -1;
     BOOL isDwm = FALSE;
     if (InterlockedCompareExchange(&g_etwOk, 0, 0)) ComputeAppFps(&fps, &low1);
-    if (fps < 0 && g_dwmOk) {
+    if (fps < 0 && g_dwmOk && !g_pubgTarget) {
         ComputeDwmFps(&fps, &low1);
         isDwm = TRUE;
     }
@@ -1359,12 +1401,12 @@ static void Tick(void)
         /* never poke a sleeping hybrid dGPU (would keep it awake and drain the battery) */
         if (!g->hybridDiscrete || g_tick - g->lastBusyTick <= 3) gpuT = GpuTemp(g);
     }
-    Render(fps, low1, gpuU, gpuT, cpuU, cpuT, isDwm, mon);
+    Render(fps, low1, gpuU, gpuT, cpuU, cpuT, isDwm, mon, fg);
 
     if (g_dump) {                                   /* --dump: diagnostics to MiniOverlay.log */
         fprintf(g_dump, "t=%d pid=%lu(+%u tree) etw=%ld src=%s fps=%d low1=%d gpu[%d]=%d%% %dC cpu=%d%% %dC\n",
                 g_tick, (unsigned long)pid, g_nPids ? g_nPids - 1 : 0, (long)g_etwOk,
-                isDwm ? "DWM" : "APP", fps, low1, g_selGpu, gpuU, gpuT, cpuU, cpuT);
+                isDwm ? "DWM" : fps >= 0 ? "APP" : "WAIT", fps, low1, g_selGpu, gpuU, gpuT, cpuU, cpuT);
         fflush(g_dump);
     }
 
@@ -1407,12 +1449,12 @@ static HICON MakeIcon(void)
 
 static void RedrawNow(void)
 {
-    HWND fg = GetForegroundWindow();
+    HWND fg = PresentationWindow(GetForegroundWindow());
     HMONITOR mon = g_unlocked ? MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST)
                               : MonitorFromWindow(fg ? fg : g_hwnd, MONITOR_DEFAULTTOPRIMARY);
     if (!g_unlocked) DwmUpdateMonitor(mon);         /* keep DWM sampling on foreground monitor during drag */
     g_forceRedraw = TRUE;
-    Render(g_last[0], g_last[1], g_last[2], g_last[3], g_last[4], g_last[5], g_lastDwm, mon);
+    Render(g_last[0], g_last[1], g_last[2], g_last[3], g_last[4], g_last[5], g_lastDwm, mon, fg);
 }
 
 static void FinishDrag(HWND h, BOOL releaseCap)
