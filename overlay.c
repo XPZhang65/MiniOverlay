@@ -24,6 +24,8 @@
 #include <tlhelp32.h>
 #include <evntrace.h>
 #include <evntcons.h>
+#include <d3d9.h>
+#include <dxgi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <math.h>
@@ -35,9 +37,9 @@
 #define APP_NAME      L"MiniOverlay"
 #define SESSION_NAME  L"MiniOverlay_PresentTrace"
 #define TICK_MS       1000
-#define DWM_POLL_MS   200
+#define FRAME_POLL_MS 200
 #define TIMER_TICK    1
-#define TIMER_DWM     2
+#define TIMER_FRAMES  2
 #define WM_TRAY       (WM_APP + 1)
 #define HK_TOGGLE     1
 #define HK_QUIT       2
@@ -81,10 +83,10 @@ static SRWLOCK       g_fpsLock = SRWLOCK_INIT;
 static DWORD         g_pids[MAX_PIDS];
 static unsigned      g_nPids;
 static DWORD         g_fgPid;
-static BOOL          g_pubgTarget;                  /* UI thread: wait for game presents while loading */
+static LONGLONG      g_targetSince;                 /* QPC of foreground change; protected by g_fpsLock */
 typedef struct { LONGLONG ts; ULONGLONG sc; DWORD pid; } Present;
 static Present       g_ring[RING];
-static unsigned      g_ringCount;
+static ULONGLONG     g_ringCount;
 static LARGE_INTEGER g_qpf;
 static TRACEHANDLE   g_session;
 static TRACEHANDLE   g_consumer = (TRACEHANDLE)INVALID_HANDLE_VALUE;
@@ -128,7 +130,12 @@ static void PendCommit(DWORD pid, DWORD tid, USHORT expectKind, LONGLONG stopTs,
             LONGLONG ts = g_pend[i].ts;
             ULONGLONG sc = g_pend[i].sc;
             g_pend[i].used = FALSE;
-            if (hr == 0) PushAppPresent(ts, sc, pid);       /* S_OK only: skip occluded/failed */
+            if (FAILED((HRESULT)hr)) return;
+            if (expectKind == 1) {
+                if (hr == S_PRESENT_OCCLUDED) return;
+            } else if (hr == DXGI_STATUS_OCCLUDED || hr == DXGI_STATUS_NO_DESKTOP_ACCESS ||
+                       hr == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS) return;
+            PushAppPresent(ts, sc, pid);
             return;
         }
     }
@@ -143,20 +150,12 @@ static BOOL IsTrackedLocked(DWORD pid)
 static void PushAppPresent(LONGLONG ts, ULONGLONG sc, DWORD pid)
 {
     AcquireSRWLockExclusive(&g_fpsLock);
-    if (!IsTrackedLocked(pid)) {
-        ReleaseSRWLockExclusive(&g_fpsLock);
-        return;
+    if (ts >= g_targetSince && IsTrackedLocked(pid)) {
+        Present *slot = &g_ring[g_ringCount++ & (RING - 1)];
+        slot->ts = ts;
+        slot->sc = sc;
+        slot->pid = pid;
     }
-    /* real-time ETW can deliver out of order (per-CPU buffers): insertion-sort into the ring */
-    unsigned j = g_ringCount, lo = g_ringCount > RING / 2 ? g_ringCount - RING / 2 : 0;
-    while (j > lo && g_ring[(j - 1) & (RING - 1)].ts > ts) {
-        g_ring[j & (RING - 1)] = g_ring[(j - 1) & (RING - 1)];
-        j--;
-    }
-    g_ring[j & (RING - 1)].ts  = ts;
-    g_ring[j & (RING - 1)].sc  = sc;
-    g_ring[j & (RING - 1)].pid = pid;
-    g_ringCount++;
     ReleaseSRWLockExclusive(&g_fpsLock);
 }
 
@@ -170,10 +169,10 @@ static void WINAPI EtwCallback(PEVENT_RECORD r)
 
     if (!memcmp(&r->EventHeader.ProviderId, &GUID_DXGI, sizeof(GUID))) {
         if (id == 42 || id == 55) {                 /* Present_Start / PresentMPO_Start */
-            if (r->UserDataLength < ps + 16) { PendClear(pid, tid); return; }
+            if (r->UserDataLength < ps + sizeof(UINT32)) { PendClear(pid, tid); return; }
             UINT32 flags;
             memcpy(&flags, (const BYTE *)r->UserData + ps, 4);
-            if (flags & 1) { PendClear(pid, tid); return; } /* DXGI_PRESENT_TEST: not a real frame */
+            if (flags & DXGI_PRESENT_TEST) { PendClear(pid, tid); return; }
             AcquireSRWLockShared(&g_fpsLock);
             BOOL tracked = IsTrackedLocked(pid);
             ReleaseSRWLockShared(&g_fpsLock);
@@ -192,6 +191,9 @@ static void WINAPI EtwCallback(PEVENT_RECORD r)
     if (!memcmp(&r->EventHeader.ProviderId, &GUID_D3D9, sizeof(GUID))) {
         if (id == 1) {                              /* Present_Start */
             if (r->UserDataLength < ps + 4) { PendClear(pid, tid); return; }
+            UINT32 flags;
+            memcpy(&flags, (const BYTE *)r->UserData + ps, 4);
+            if (flags & (D3DPRESENT_UPDATEOVERLAYONLY | D3DPRESENT_HIDEOVERLAY)) { PendClear(pid, tid); return; }
             AcquireSRWLockShared(&g_fpsLock);
             BOOL tracked = IsTrackedLocked(pid);
             ReleaseSRWLockShared(&g_fpsLock);
@@ -324,69 +326,75 @@ static int CmpFloatDesc(const void *a, const void *b)
     return (x < y) - (x > y);
 }
 
+static int CmpPresent(const void *a, const void *b)
+{
+    const Present *x = (const Present *)a, *y = (const Present *)b;
+    if (x->pid != y->pid) return x->pid < y->pid ? -1 : 1;
+    if (x->sc != y->sc) return x->sc < y->sc ? -1 : 1;
+    return (x->ts > y->ts) - (x->ts < y->ts);
+}
+
 /* fps / low1 = -1 when foreground app is not actively presenting via DXGI/D3D9 */
 static void ComputeAppFps(int *fps, int *low1)
 {
     static Present all[RING];
-    static LONGLONG ts[RING];
     static float dt[RING];
-    unsigned n, cnt;
-
     *fps = *low1 = -1;
+    unsigned n = 0;
+    BOOL sorted = TRUE;
+    LONGLONG newest = 0;
     AcquireSRWLockShared(&g_fpsLock);
-    cnt = g_ringCount;
-    n = cnt < RING ? cnt : RING;
-    for (unsigned i = 0; i < n; i++) all[i] = g_ring[(cnt - n + i) & (RING - 1)];
+    ULONGLONG first = g_ringCount > RING ? g_ringCount - RING : 0;
+    for (ULONGLONG i = first; i < g_ringCount; i++) {
+        Present p = g_ring[i & (RING - 1)];
+        if (p.ts < g_targetSince || !IsTrackedLocked(p.pid)) continue;
+        if (n && sorted && CmpPresent(&all[n - 1], &p) > 0) sorted = FALSE;
+        if (p.ts > newest) newest = p.ts;
+        all[n++] = p;
+    }
     ReleaseSRWLockShared(&g_fpsLock);
     if (n < 2) return;
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    LONGLONG f = g_qpf.QuadPart, newest = all[n - 1].ts;
-    /* A game can still be rendering while the next ETW batch is in transit.
-       Allow two one-second flush/tick intervals plus scheduling jitter for PUBG. */
-    LONGLONG maxAge = g_pubgTarget ? (f * 5) / 2 : (f * 3) / 2;
+    LONGLONG f = g_qpf.QuadPart, maxAge = (f * 5) / 2;
     if (now.QuadPart - newest > maxAge) return;
 
-    /* a process tree may present on several swap chains: key by (pid, swapchain) and
-       pick the one with the most presents during the last second (exact count, no cap) */
-    unsigned s1 = n;
-    while (s1 > 0 && newest - all[s1 - 1].ts <= f) s1--;
-    ULONGLONG sc = all[n - 1].sc;
-    DWORD spid = all[n - 1].pid;
-    unsigned bestCnt = 0;
-    for (unsigned i = s1; i < n; i++) {
-        BOOL seen = FALSE;
-        for (unsigned k = s1; k < i; k++)
-            if (all[k].sc == all[i].sc && all[k].pid == all[i].pid) { seen = TRUE; break; }
-        if (seen) continue;
-        unsigned cntSc = 1;
-        for (unsigned k = i + 1; k < n; k++)
-            if (all[k].sc == all[i].sc && all[k].pid == all[i].pid) cntSc++;
-        if (cntSc > bestCnt) { bestCnt = cntSc; sc = all[i].sc; spid = all[i].pid; }
+    /* Group by PID/swap chain and sort timestamps outside the ETW callback lock.
+       An ordinary single-chain stream already arrives in this order. */
+    if (!sorted) qsort(all, n, sizeof *all, CmpPresent);
+    unsigned unique = 1;
+    for (unsigned i = 1; i < n; i++)
+        if (CmpPresent(&all[unique - 1], &all[i]) != 0) all[unique++] = all[i];
+
+    unsigned bestStart = 0, bestEnd = 0, bestCount = 0;
+    LONGLONG bestLast = 0;
+    for (unsigned begin = 0, end; begin < unique; begin = end) {
+        unsigned segment = begin;
+        for (end = begin + 1; end < unique && all[end].pid == all[begin].pid && all[end].sc == all[begin].sc; end++)
+            if (all[end].ts - all[end - 1].ts > maxAge) segment = end;
+        LONGLONG last = all[end - 1].ts;
+        if (end - segment < 2 || now.QuadPart - last > maxAge) continue;
+        unsigned recent = end;
+        while (recent > segment && newest - all[recent - 1].ts <= f) recent--;
+        unsigned count = end - recent;
+        if (count > bestCount || (count == bestCount && last > bestLast)) {
+            bestStart = segment;
+            bestEnd = end;
+            bestCount = count;
+            bestLast = last;
+        }
     }
+    if (!bestEnd) return;
+
+    /* Use the last interval even below 1 FPS, but never span a presentation pause. */
+    unsigned i = bestEnd - 2;
+    while (i > bestStart && bestLast - all[i - 1].ts <= f) i--;
+    *fps = (int)((double)(bestEnd - 1 - i) * f / (double)(bestLast - all[i].ts) + 0.5);
+
     unsigned m = 0;
-    for (unsigned i = 0; i < n; i++)
-        if (all[i].sc == sc && all[i].pid == spid) ts[m++] = all[i].ts;
-    n = m;
-    if (n < 2) return;
-    LONGLONG last = ts[n - 1];
-
-    /* average FPS over the last second of presents */
-    unsigned i = n - 1;
-    while (i > 0 && last - ts[i - 1] <= f) i--;
-    if (i == n - 1) i = n - 2;                        /* < 1 frame per second: use last interval */
-    if (last - ts[i] > 0) *fps = (int)((double)(n - 1 - i) * f / (double)(last - ts[i]) + 0.5);
-
-    /* 1% low = 99th percentile frame time over the last 10 s */
-    unsigned j = n - 1;
-    m = 0;
-    while (j > 0 && last - ts[j - 1] <= 10 * f) j--;
-    for (unsigned k = (j ? j : 1); k < n; k++) {
-        LONGLONG d = ts[k] - ts[k - 1];
-        if (d > 0) dt[m++] = (float)d;
-    }
-    if (!m) return;
+    for (unsigned k = bestEnd - 1; k > bestStart && bestLast - all[k - 1].ts <= 10 * f; k--)
+        dt[m++] = (float)(all[k].ts - all[k - 1].ts);
     qsort(dt, m, sizeof(float), CmpFloatDesc);
     *low1 = (int)((double)f / dt[m / 100] + 0.5);     /* worst 1% boundary */
 }
@@ -428,6 +436,9 @@ typedef HRESULT (WINAPI *PFN_DcompGetStats)(DCOMP_FRAME_ID, DCOMP_FRAME_STATS *,
 typedef HRESULT (WINAPI *PFN_DcompGetTargetStats)(DCOMP_FRAME_ID, const DCOMP_TARGET_ID *, DCOMP_TARGET_STATS *);
 
 static HMODULE                 g_dcompDll;
+static HMODULE                 g_dwmApiDll;
+typedef HRESULT (WINAPI *PFN_WindowAttribute)(HWND, DWORD, PVOID, DWORD);
+static PFN_WindowAttribute     pWindowAttribute;
 static PFN_DcompGetFrameId     pDcompGetFrameId;
 static PFN_DcompGetStats       pDcompGetStats;
 static PFN_DcompGetTargetStats pDcompGetTargetStats;
@@ -510,6 +521,9 @@ static void DwmUpdateMonitor(HMONITOR mon)
 
 static void DwmInit(void)
 {
+    g_dwmApiDll = LoadLibraryW(L"dwmapi.dll");
+    if (g_dwmApiDll)
+        pWindowAttribute = (PFN_WindowAttribute)(void *)GetProcAddress(g_dwmApiDll, "DwmGetWindowAttribute");
     g_dcompDll = LoadLibraryW(L"dcomp.dll");
     if (!g_dcompDll) return;
     pDcompGetFrameId     = (PFN_DcompGetFrameId)(void *)GetProcAddress(g_dcompDll, "DCompositionGetFrameId");
@@ -878,6 +892,8 @@ static void GpuSample(int tick, DWORD fgPid)
 typedef struct { wchar_t txt[16]; COLORREF col; const wchar_t *tmpl; int gap; BOOL right; } Seg;
 
 static HWND     g_hwnd;
+static HWND     g_targetWindow;
+static BOOL     g_desktopTarget;
 static HDC      g_mem;
 static HBITMAP  g_dib, g_oldBmp;
 static BYTE    *g_bits;
@@ -1248,39 +1264,64 @@ static void Render(int fps, int low1, int gpuU, int gpuT, int cpuU, int cpuT, BO
     SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
-/* PUBG can leave a hidden BattlEye dialog as the Win32 foreground window while
-   the visible game is already rendering. Check the unobscured window on that
-   monitor before accepting this specific launcher -> game handoff. */
+static BOOL DesktopSurface(HWND window)
+{
+    if (!window) return FALSE;
+    HWND shell = GetShellWindow();
+    if (window == GetDesktopWindow() || window == shell) return TRUE;
+    DWORD pid = 0, shellPid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    GetWindowThreadProcessId(shell, &shellPid);
+    wchar_t cls[32];
+    if (!shellPid || pid != shellPid || !GetClassNameW(window, cls, 32)) return FALSE;
+    return !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") ||
+           !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd");
+}
+
+static HWND VisibleRoot(HWND window)
+{
+    HWND root = window ? GetAncestor(window, GA_ROOT) : NULL;
+    if (!root || root == g_hwnd || !IsWindowVisible(root) || IsIconic(root)) return NULL;
+    DWORD cloaked = 0;
+    if (pWindowAttribute && SUCCEEDED(pWindowAttribute(root, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof cloaked)) && cloaked)
+        return NULL;
+    return root;
+}
+
 static HWND PresentationWindow(HWND fg)
 {
-    if (!fg || IsWindowVisible(fg)) return fg;
+    if (!fg) return NULL;
+    if (fg == g_hwnd) return VisibleRoot(g_targetWindow);
+    HWND window = VisibleRoot(fg);
+    if (window) return window;
+
+    /* A hidden launcher/dialog can retain foreground ownership. Prefer windows
+       tied to that input queue or owner before considering the visible monitor. */
+    GUITHREADINFO gui = {0};
+    gui.cbSize = sizeof gui;
+    DWORD thread = GetWindowThreadProcessId(fg, NULL);
+    if (thread && GetGUIThreadInfo(thread, &gui)) {
+        window = VisibleRoot(gui.hwndFocus);
+        if (!window) window = VisibleRoot(gui.hwndActive);
+        if (window) return window;
+    }
+    window = VisibleRoot(GetAncestor(fg, GA_ROOTOWNER));
+    if (window) return window;
     HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi = { sizeof mi };
-    if (!GetMonitorInfoW(mon, &mi)) return fg;
+    MONITORINFO mi = {0};
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(mon, &mi)) return NULL;
     POINT center = { (mi.rcMonitor.left + mi.rcMonitor.right) / 2,
                      (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 };
-    HWND game = GetAncestor(WindowFromPoint(center), GA_ROOT);
-    wchar_t cls[32];
-    if (!game || IsIconic(game) || !GetClassNameW(game, cls, 32) || wcscmp(cls, L"UnrealWindow"))
-        return fg;
-
-    DWORD launcherPid = 0, gamePid = 0;
-    GetWindowThreadProcessId(fg, &launcherPid);
-    GetWindowThreadProcessId(game, &gamePid);
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return fg;
-    PROCESSENTRY32W pe;
-    pe.dwSize = sizeof pe;
-    BOOL launcherFound = FALSE, gameFound = FALSE;
-    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        if (pe.th32ProcessID == launcherPid)
-            launcherFound = !_wcsicmp(pe.szExeFile, L"TslGame_BE.exe");
-        if (pe.th32ProcessID == gamePid)
-            gameFound = !_wcsicmp(pe.szExeFile, L"TslGame.exe");
-        if (launcherFound && gameFound) break;
-    }
-    CloseHandle(snap);
-    return launcherFound && gameFound ? game : fg;
+    window = VisibleRoot(WindowFromPoint(center));
+    if (!window || DesktopSurface(window) ||
+        (GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return NULL;
+    if (IsFgFullscreen(window, &mi.rcMonitor)) return window;
+    DWORD fgPid = 0, pid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    GetWindowThreadProcessId(window, &pid);
+    HWND owner = GetAncestor(fg, GA_ROOTOWNER);
+    return (pid && pid == fgPid) || (owner && owner == GetAncestor(window, GA_ROOTOWNER)) ? window : NULL;
 }
 
 /* full same-exe process tree of the foreground window (handles Chrome/Edge/Electron/Firefox
@@ -1291,7 +1332,8 @@ static void UpdateTargets(DWORD pid, BOOL changed)
     static ProcPair same[1024];
     DWORD list[MAX_PIDS];
     unsigned n = 0;
-    if (changed) g_pubgTarget = FALSE;
+    LARGE_INTEGER since = {0};
+    if (changed) QueryPerformanceCounter(&since);
     if (pid) list[n++] = pid;
 
     HANDLE snap = pid ? CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) : INVALID_HANDLE_VALUE;
@@ -1303,7 +1345,6 @@ static void UpdateTargets(DWORD pid, BOOL changed)
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
             if (pe.th32ProcessID == pid) { wcscpy(name, pe.szExeFile); break; }
         if (name[0]) {
-            g_pubgTarget = !_wcsicmp(name, L"TslGame.exe");
             unsigned ns = 0;
             pe.dwSize = sizeof pe;
             for (BOOL ok = Process32FirstW(snap, &pe); ok && ns < 1024; ok = Process32NextW(snap, &pe))
@@ -1352,19 +1393,37 @@ static void UpdateTargets(DWORD pid, BOOL changed)
     memcpy(g_pids, list, n * sizeof(DWORD));
     g_nPids = n;
     g_fgPid = pid;
-    if (changed) g_ringCount = 0;
+    if (changed) {
+        g_targetSince = since.QuadPart;
+        g_ringCount = 0;
+    }
     ReleaseSRWLockExclusive(&g_fpsLock);
+}
+
+static void SelectFrameTarget(HWND window, BOOL refresh)
+{
+    BOOL desktop = DesktopSurface(window);
+    DWORD pid = 0;
+    if (window && !desktop) GetWindowThreadProcessId(window, &pid);
+    BOOL changed = window != g_targetWindow || pid != g_fgPid || desktop != g_desktopTarget;
+    if (changed || (refresh && pid)) UpdateTargets(pid, changed);
+    if (desktop && !g_desktopTarget) {
+        g_dwmLastId = 0;
+        DwmResetHistory();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        g_dwmIncompleteUntil = now.QuadPart + g_qpf.QuadPart;
+    }
+    g_targetWindow = window;
+    g_desktopTarget = desktop;
 }
 
 static void CALLBACK FgHookProc(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD tid, DWORD ms)
 {
     (void)h; (void)ev; (void)obj; (void)child; (void)tid; (void)ms;
-    if (!hwnd) return;
+    if (!hwnd || hwnd != GetForegroundWindow()) return; /* queued notification for a previous foreground */
     hwnd = PresentationWindow(hwnd);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid || pid == GetCurrentProcessId()) return;
-    if (pid != g_fgPid) UpdateTargets(pid, TRUE);
+    SelectFrameTarget(hwnd, FALSE);
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
     DwmUpdateMonitor(mon);
 }
@@ -1372,23 +1431,18 @@ static void CALLBACK FgHookProc(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG obj, 
 static void Tick(void)
 {
     g_tick++;
-    HWND fg = PresentationWindow(GetForegroundWindow());
-    DWORD pid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &pid);
-    if (pid == GetCurrentProcessId()) pid = g_fgPid;
-    if (pid != g_fgPid) UpdateTargets(pid, TRUE);
-    else if (g_tick % 5 == 0) UpdateTargets(pid, FALSE); /* refresh child GPU PIDs even in DWM mode */
+    HWND rawFg = GetForegroundWindow();
+    HWND fg = PresentationWindow(rawFg);
+    SelectFrameTarget(fg, g_tick % 5 == 0);
+    DWORD pid = g_fgPid;
 
     HMONITOR mon = MonitorFromWindow(fg ? fg : g_hwnd, MONITOR_DEFAULTTOPRIMARY);
     DwmUpdateMonitor(mon);
 
     int fps = -1, low1 = -1;
-    BOOL isDwm = FALSE;
-    if (InterlockedCompareExchange(&g_etwOk, 0, 0)) ComputeAppFps(&fps, &low1);
-    if (fps < 0 && g_dwmOk && !g_pubgTarget) {
-        ComputeDwmFps(&fps, &low1);
-        isDwm = TRUE;
-    }
+    BOOL isDwm = g_desktopTarget && g_dwmOk;
+    if (isDwm) ComputeDwmFps(&fps, &low1);
+    else if (pid && InterlockedCompareExchange(&g_etwOk, 0, 0)) ComputeAppFps(&fps, &low1);
 
     int cpuU = CpuUsage();
     if (g_pdh) PdhCollectQueryData(g_pdh);
@@ -1404,8 +1458,10 @@ static void Tick(void)
     Render(fps, low1, gpuU, gpuT, cpuU, cpuT, isDwm, mon, fg);
 
     if (g_dump) {                                   /* --dump: diagnostics to MiniOverlay.log */
-        fprintf(g_dump, "t=%d pid=%lu(+%u tree) etw=%ld src=%s fps=%d low1=%d gpu[%d]=%d%% %dC cpu=%d%% %dC\n",
-                g_tick, (unsigned long)pid, g_nPids ? g_nPids - 1 : 0, (long)g_etwOk,
+        DWORD rawPid = 0;
+        if (rawFg) GetWindowThreadProcessId(rawFg, &rawPid);
+        fprintf(g_dump, "t=%d fg=%lu pid=%lu(+%u tree) etw=%ld src=%s fps=%d low1=%d gpu[%d]=%d%% %dC cpu=%d%% %dC\n",
+                g_tick, (unsigned long)rawPid, (unsigned long)pid, g_nPids ? g_nPids - 1 : 0, (long)g_etwOk,
                 isDwm ? "DWM" : fps >= 0 ? "APP" : "WAIT", fps, low1, g_selGpu, gpuU, gpuT, cpuU, cpuT);
         fflush(g_dump);
     }
@@ -1637,7 +1693,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_TIMER:
-        if (w == TIMER_DWM) { if (g_visible) DwmPoll(); return 0; }
+        if (w == TIMER_FRAMES) {
+            static ULONGLONG lastFlush;
+            if (!g_visible) return 0;
+            if (g_desktopTarget) DwmPoll();
+            else if (g_fgPid && g_session && InterlockedCompareExchange(&g_etwOk, 0, 0)) {
+                /* Deliver partially filled ETW buffers between the one-second UI samples. */
+                ULONGLONG now = GetTickCount64();
+                if (now - lastFlush >= 500) {
+                    lastFlush = now;
+                    ControlTraceW(g_session, NULL, EtwProps(), EVENT_TRACE_CONTROL_FLUSH);
+                }
+            }
+            return 0;
+        }
         Tick();
         return 0;
     case WM_HOTKEY:
@@ -1652,10 +1721,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             g_forceRedraw = TRUE;
             g_dwmLastId = 0;
             DwmResetHistory();
-            if (g_dwmOk) SetTimer(h, TIMER_DWM, DWM_POLL_MS, NULL);
+            if (g_dwmOk || g_session) SetTimer(h, TIMER_FRAMES, FRAME_POLL_MS, NULL);
             Tick();
         } else {
-            KillTimer(h, TIMER_DWM);
+            KillTimer(h, TIMER_FRAMES);
         }
         return 0;
     toggle_unlock:
@@ -1664,7 +1733,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             ShowWindow(h, SW_SHOWNOACTIVATE);
             g_dwmLastId = 0;
             DwmResetHistory();
-            if (g_dwmOk) SetTimer(h, TIMER_DWM, DWM_POLL_MS, NULL);
+            if (g_dwmOk || g_session) SetTimer(h, TIMER_FRAMES, FRAME_POLL_MS, NULL);
             Tick();
         }
         SetUnlocked(!g_unlocked);
@@ -1933,7 +2002,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     Tick();
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     SetTimer(g_hwnd, TIMER_TICK, TICK_MS, NULL);
-    if (g_dwmOk) SetTimer(g_hwnd, TIMER_DWM, DWM_POLL_MS, NULL);
+    if (g_dwmOk || g_session) SetTimer(g_hwnd, TIMER_FRAMES, FRAME_POLL_MS, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1946,6 +2015,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     GpuClose();
     if (g_pdh) PdhCloseQuery(g_pdh);
     if (g_dcompDll) FreeLibrary(g_dcompDll);
+    if (g_dwmApiDll) FreeLibrary(g_dwmApiDll);
     if (g_shcoreDll) FreeLibrary(g_shcoreDll);
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
     return 0;

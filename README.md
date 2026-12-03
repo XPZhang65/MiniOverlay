@@ -8,8 +8,8 @@
 
 - **极简轻量**：单文件纯 C（[overlay.c](overlay.c)），编译后约 **90 KB**，仅依赖 Windows 系统库，**零第三方 DLL**，任务管理器私有工作集实测约 **0.75 MB**。
 - **不注入游戏**：通过 ETW 实时监听 DXGI（D3D10/11/12）与 D3D9 `Present` 事件采集前景应用帧率，不注入进程、不触发反作弊；自动追踪完整同名进程树（兼容 Chrome / Edge / Electron GPU 子进程）。
-- **Win11 桌面合成器自动回退（`DWM`）**：前台应用未主动走 DXGI/D3D9 交换链时（如滚动浏览器/Electron 应用或桌面操作），自动切换为 Windows 11 Compositor Clock（`dcomp.dll`），精确匹配当前显示器，**无需管理员权限**即可显示实时帧率。
-- **PUBG 帧率**：BattlEye 启动器隐藏后，如果显示器中央可见 PUBG，浮层会跟踪游戏窗口。等待游戏帧样本时显示 `FPS --`。
+- **前台应用帧率（`FPS`）**。窗口化和全屏游戏共用同一套规则。浮层跟踪可见前台窗口，在同一交换链取得连续有效帧后显示 FPS 和 1% LOW。加载、暂停或采样暂时不可用时显示 `FPS --`。切换窗口后重新采样。
+- **桌面帧率（`DWM`）**。Windows 11 的桌面或任务栏处于前台时，浮层从当前显示器的 Compositor Clock 读取合成帧率，无需管理员权限。
 - **显卡通用 & 笔记本省电**：支持 NVIDIA / AMD / Intel 显卡（使用标准 D3DKMT + PDH 接口），自动识别前台正在使用的 GPU；混合输出笔记本独显休眠时跳过温度查询，不唤醒独显耗电。
 - **完整外观自定义**：
   - **显示位置**：6 个预设位置（自动避开任务栏、全屏时贴边）+ **`Alt+Shift+M` 解锁自由拖动**（按相对比例保存，多屏不同分辨率/DPI 自动适配）。
@@ -40,7 +40,7 @@
 
 | 指标 | 来源 |
 |---|---|
-| 前台应用 `FPS` / `1% LOW` | ETW 实时会话：`Microsoft-Windows-DXGI`（Event 42/43、55/56）与 `Microsoft-Windows-D3D9`（Event 1/2），匹配 `S_OK` 过滤遮挡与失败帧；`1% LOW` 为最近 10 秒帧时间第 99 百分位 |
+| 前台应用 `FPS` / `1% LOW` | DXGI（事件 42/43、55/56）与 D3D9（事件 1/2）的 ETW 成功提交记录，过滤测试、遮挡及失败帧。FPS 根据同一交换链的提交间隔计算，1% LOW 取最近 10 秒连续帧时间第 99 百分位的倒数。 |
 | 桌面合成器 `DWM` / `1% LOW` | Windows 11 Compositor Clock（`DCompositionGetFrameId` / `DCompositionGetStatistics` / `DCompositionGetTargetStatistics`）+ `QueryDisplayConfig` 匹配当前显示器，按 `completedStats.time` 统计 |
 | CPU 占用 | `GetSystemTimes` |
 | CPU 温度 | Windows `Thermal Zone Information`（ACPI 热区性能计数器，零驱动） |
@@ -69,6 +69,15 @@ gcc -Os -s -Wall -Wextra -Wl,--subsystem,windows overlay.c -o MiniOverlay.exe -l
 
 # Zig
 zig cc -target x86_64-windows-gnu -Os -s -Wall -Wextra -Wl,--subsystem,windows overlay.c -o MiniOverlay.exe -ladvapi32 -lpdh -luser32 -lgdi32 -lshell32
+```
+
+### 帧率回归测试
+
+在 Visual Studio 的 x64 开发者命令提示符中运行以下命令，可验证前台切换、延迟交付和暂停恢复时的帧率读数。测试使用模拟窗口和时钟。
+
+```bat
+cl /nologo /O1 /std:c11 /utf-8 tests\frame_source.c /Fe:frame-source-tests.exe /link advapi32.lib pdh.lib user32.lib gdi32.lib shell32.lib
+frame-source-tests.exe
 ```
 
 ## 开源协议 / License
