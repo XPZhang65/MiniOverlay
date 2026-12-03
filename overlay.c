@@ -34,6 +34,14 @@
 #include <wchar.h>
 #include <stdio.h>
 
+/* Some MinGW-w64 headers omit these D3D9Ex present flags from the Windows SDK. */
+#ifndef D3DPRESENT_UPDATEOVERLAYONLY
+#define D3DPRESENT_UPDATEOVERLAYONLY 0x00000020L
+#endif
+#ifndef D3DPRESENT_HIDEOVERLAY
+#define D3DPRESENT_HIDEOVERLAY       0x00000040L
+#endif
+
 #define APP_NAME      L"MiniOverlay"
 #define SESSION_NAME  L"MiniOverlay_PresentTrace"
 #define TICK_MS       1000
